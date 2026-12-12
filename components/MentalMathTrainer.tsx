@@ -3,6 +3,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AnimatePresence, motion, useReducedMotion} from 'motion/react';
 import {
+  AlertTriangle,
   AlignJustify,
   ArrowRight,
   Check,
@@ -38,17 +39,29 @@ import {
   buildMentalHint,
   formatChainStepSpeech,
   formatProblemSpeech,
-  generateChainProblem,
-  generateProblem,
   speakIndonesian,
+  tryGenerateChainProblem,
+  tryGenerateProblem,
+  validatePracticeConfig,
 } from '@/lib/math-engine';
+import {
+  ThemeMode,
+  clearHistoryStorage,
+  loadPersistedState,
+  saveBestStreak,
+  saveConfig,
+  saveHistory,
+  saveTheme,
+} from '@/lib/storage';
+import {
+  computeAttemptDurationMs,
+  computeElapsedTenthsSec,
+  computeSprintRemainingSeconds,
+  createSprintDeadline,
+  getMonotonicNow,
+  isSprintExpired,
+} from '@/lib/timer';
 import FluencyPanel, {formatDuration} from '@/components/FluencyPanel';
-
-const STORAGE_CONFIG_KEY = 'hitungmental_config_v3';
-const STORAGE_HISTORY_KEY = 'hitungmental_history_v1';
-const STORAGE_THEME_KEY = 'hitungmental_theme_v1';
-
-type ThemeMode = 'light' | 'dark';
 
 const INITIAL_PROBLEM: MathProblem = {
   id: 'initial-1',
@@ -115,8 +128,8 @@ export default function MentalMathTrainer() {
 
   const [config, setConfig] = useState<PracticeConfig>(DEFAULT_CONFIG);
   const [theme, setTheme] = useState<ThemeMode>('light');
+  const [sessionStarted, setSessionStarted] = useState<boolean>(false);
   const [problem, setProblem] = useState<MathProblem>(INITIAL_PROBLEM);
-  const [problemStartAt, setProblemStartAt] = useState<number>(0);
 
   // Flash working-memory state (hide equation after N ms)
   const [isEquationHidden, setIsEquationHidden] = useState<boolean>(false);
@@ -152,14 +165,22 @@ export default function MentalMathTrainer() {
   const [sprintSessionIds, setSprintSessionIds] = useState<string[]>([]);
 
   const isTransitioningRef = useRef<boolean>(false);
+  const hasHydratedRef = useRef<boolean>(false);
+  const problemStartMonoRef = useRef<number | null>(null);
+  const sprintDeadlineRef = useRef<number | null>(null);
   const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chainTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const historyRef = useRef<AttemptRecord[]>([]);
+  const sessionStartedRef = useRef<boolean>(false);
 
   useEffect(() => {
     historyRef.current = history;
   }, [history]);
+
+  useEffect(() => {
+    sessionStartedRef.current = sessionStarted;
+  }, [sessionStarted]);
 
   const activeQuestionType: 'choice' | 'essay' =
     config.mode === 'chain'
@@ -207,122 +228,98 @@ export default function MentalMathTrainer() {
     [clearFlashTimer],
   );
 
-  // Hydrate saved config, history & theme from localStorage
+  // Hydrate saved config, history, bestStreak & theme from localStorage without race overwrites
   useEffect(() => {
     const rafId = requestAnimationFrame(() => {
-      try {
-        const savedConfig = localStorage.getItem(STORAGE_CONFIG_KEY);
-        let activeConfig = DEFAULT_CONFIG;
-        if (savedConfig) {
-          const parsed = JSON.parse(savedConfig) as Partial<PracticeConfig>;
-          activeConfig = {
-            ...DEFAULT_CONFIG,
-            ...parsed,
-            operations:
-              Array.isArray(parsed.operations) && parsed.operations.length > 0
-                ? parsed.operations.filter(
-                    (op): op is Operation => op === 'add' || op === 'sub' || op === 'mul',
-                  )
-                : DEFAULT_CONFIG.operations,
-          };
-          setConfig(activeConfig);
-        }
+      const storage = typeof window !== 'undefined' ? window.localStorage : null;
+      const loaded = loadPersistedState(storage);
+      hasHydratedRef.current = true;
 
-        let loadedHistory: AttemptRecord[] = [];
-        const savedHistory = localStorage.getItem(STORAGE_HISTORY_KEY);
-        if (savedHistory) {
-          const parsedHistory = JSON.parse(savedHistory) as AttemptRecord[];
-          if (Array.isArray(parsedHistory)) {
-            loadedHistory = parsedHistory.slice(0, 100);
-            setHistory(loadedHistory);
-            historyRef.current = loadedHistory;
-            let maxRun = 0;
-            let curRun = 0;
-            for (const item of [...loadedHistory].reverse()) {
-              if (item.isCorrect) {
-                curRun += 1;
-                if (curRun > maxRun) maxRun = curRun;
-              } else {
-                curRun = 0;
-              }
-            }
-            setBestStreak(maxRun);
-          }
-        }
+      setConfig(loaded.config);
+      setHistory(loaded.history);
+      historyRef.current = loaded.history;
+      setBestStreak(loaded.bestStreak);
+      setTheme(loaded.theme);
+      document.documentElement.classList.toggle('dark', loaded.theme === 'dark');
 
-        const savedTheme = localStorage.getItem(STORAGE_THEME_KEY);
-        if (savedTheme === 'dark' || savedTheme === 'light') {
-          setTheme(savedTheme);
-          document.documentElement.classList.toggle('dark', savedTheme === 'dark');
-        }
+      if (loaded.migratedLegacyConfig) {
+        saveConfig(storage, loaded.config);
+      }
 
-        const fresh = generateProblem(activeConfig, loadedHistory);
-        setProblem(fresh);
-        setProblemStartAt(fresh.createdAt);
-        setChainProblem(generateChainProblem(activeConfig));
-        if (activeConfig.mode !== 'chain') {
-          scheduleFlashHide(activeConfig.flashMs, activeConfig.audioEnabled && activeConfig.audioOnly);
-        }
-      } catch {
-        // Ignore storage errors
+      const freshProblem = tryGenerateProblem(loaded.config, loaded.history);
+      if (freshProblem.ok) {
+        setProblem(freshProblem.problem);
+      }
+      problemStartMonoRef.current = null;
+      sprintDeadlineRef.current = null;
+
+      const freshChain = tryGenerateChainProblem(loaded.config);
+      if (freshChain.ok) {
+        setChainProblem(freshChain.problem);
       }
     });
 
     return () => cancelAnimationFrame(rafId);
-  }, [scheduleFlashHide]);
+  }, []);
 
   const handleThemeChange = (nextTheme: ThemeMode) => {
     setTheme(nextTheme);
     document.documentElement.classList.toggle('dark', nextTheme === 'dark');
-    try {
-      localStorage.setItem(STORAGE_THEME_KEY, nextTheme);
-    } catch {
-      // Ignore storage errors
-    }
+    saveTheme(typeof window !== 'undefined' ? window.localStorage : null, nextTheme);
   };
 
-  // Persist config & history
+  // Persist config, history & bestStreak ONLY after hydration has completed
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config));
-    } catch {
-      // Ignore
-    }
+    if (!hasHydratedRef.current) return;
+    saveConfig(typeof window !== 'undefined' ? window.localStorage : null, config);
   }, [config]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(history.slice(0, 100)));
-    } catch {
-      // Ignore
-    }
+    if (!hasHydratedRef.current) return;
+    saveHistory(typeof window !== 'undefined' ? window.localStorage : null, history);
   }, [history]);
 
-  // Live elapsed timer for current question
+  useEffect(() => {
+    if (!hasHydratedRef.current) return;
+    saveBestStreak(typeof window !== 'undefined' ? window.localStorage : null, bestStreak);
+  }, [bestStreak]);
+
+  // Live monotonic elapsed timer for current question (only runs after user clicks Mulai)
   useEffect(() => {
     const timer = setInterval(() => {
-      if (sprintFinished || problemStartAt === 0) return;
+      if (!sessionStarted || sprintFinished || problemStartMonoRef.current === null) return;
       if (config.mode === 'chain' && chainPhase !== 'answering') return;
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - problemStartAt) / 100) / 10));
+      setElapsedSec(computeElapsedTenthsSec(problemStartMonoRef.current));
     }, 200);
     return () => clearInterval(timer);
-  }, [problemStartAt, sprintFinished, config.mode, chainPhase]);
+  }, [sessionStarted, sprintFinished, config.mode, chainPhase]);
 
-  // Sprint 60s countdown
+  // Drift-free absolute-deadline Sprint 60s countdown
   useEffect(() => {
     if (config.mode !== 'sprint60' || !sprintActive || sprintFinished) return;
-    const secInterval = setInterval(() => {
-      setSprintRemaining((prev) => {
-        if (prev <= 1) {
-          setSprintActive(false);
-          setSprintFinished(true);
-          return 0;
+    const deadlineInterval = setInterval(() => {
+      const nowWall = Date.now();
+      const remaining = computeSprintRemainingSeconds(sprintDeadlineRef.current, nowWall);
+      if (isSprintExpired(sprintDeadlineRef.current, nowWall) || remaining <= 0) {
+        if (advanceTimerRef.current) {
+          clearTimeout(advanceTimerRef.current);
+          advanceTimerRef.current = null;
         }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(secInterval);
-  }, [config.mode, sprintActive, sprintFinished]);
+        clearFlashTimer();
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+        }
+        sprintDeadlineRef.current = null;
+        problemStartMonoRef.current = null;
+        setSprintRemaining(0);
+        setSprintActive(false);
+        setSprintFinished(true);
+        return;
+      }
+      setSprintRemaining(remaining);
+    }, 200);
+    return () => clearInterval(deadlineInterval);
+  }, [config.mode, sprintActive, sprintFinished, clearFlashTimer]);
 
   // Cleanup all timers & speech on unmount
   useEffect(() => {
@@ -340,6 +337,7 @@ export default function MentalMathTrainer() {
   const playChainSequence = useCallback(
     (targetChain: ChainProblem, activeCfg: PracticeConfig) => {
       clearChainTimer();
+      problemStartMonoRef.current = null;
       setChainPhase('playing');
       setChainStepIdx(0);
       setInputValue('');
@@ -360,7 +358,7 @@ export default function MentalMathTrainer() {
             advanceStep(idx + 1);
           } else {
             setChainPhase('answering');
-            setProblemStartAt(Date.now());
+            problemStartMonoRef.current = getMonotonicNow();
             setElapsedSec(0);
             const qType =
               activeCfg.answerMode === 'mixed'
@@ -378,14 +376,47 @@ export default function MentalMathTrainer() {
     [clearChainTimer, focusInput],
   );
 
+  const stopPracticeSession = useCallback(() => {
+    if (advanceTimerRef.current) {
+      clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+    clearFlashTimer();
+    clearChainTimer();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+
+    problemStartMonoRef.current = null;
+    sprintDeadlineRef.current = null;
+    setSessionStarted(false);
+    setSprintActive(false);
+    setSprintFinished(false);
+    setSprintRemaining(60);
+    setSprintSessionIds([]);
+    setElapsedSec(0);
+    setChainPhase('idle');
+    setIsEquationHidden(false);
+    setInputValue('');
+    setSelectedChoice(null);
+    setFeedback(null);
+    setHintStepCount(0);
+    setQuestionIndex(1);
+    isTransitioningRef.current = false;
+  }, [clearChainTimer, clearFlashTimer]);
+
   const startNewChain = useCallback(
     (activeCfg: PracticeConfig = config) => {
-      const nextChain = generateChainProblem(activeCfg);
-      setChainProblem(nextChain);
+      const result = tryGenerateChainProblem(activeCfg);
+      if (!result.ok) {
+        stopPracticeSession();
+        return;
+      }
+      setChainProblem(result.problem);
       setQuestionIndex((prev) => prev + 1);
-      playChainSequence(nextChain, activeCfg);
+      playChainSequence(result.problem, activeCfg);
     },
-    [config, playChainSequence],
+    [config, playChainSequence, stopPracticeSession],
   );
 
   const loadNextProblem = useCallback(
@@ -400,9 +431,15 @@ export default function MentalMathTrainer() {
         return;
       }
 
-      const next = generateProblem(nextConfig, historyRef.current);
+      const generated = tryGenerateProblem(nextConfig, historyRef.current);
+      if (!generated.ok) {
+        stopPracticeSession();
+        return;
+      }
+
+      const next = generated.problem;
       setProblem(next);
-      setProblemStartAt(next.createdAt);
+      problemStartMonoRef.current = getMonotonicNow();
       setElapsedSec(0);
       setInputValue('');
       setSelectedChoice(null);
@@ -423,7 +460,7 @@ export default function MentalMathTrainer() {
         focusInput();
       }
     },
-    [config, focusInput, scheduleFlashHide, startNewChain],
+    [config, focusInput, scheduleFlashHide, startNewChain, stopPracticeSession],
   );
 
   const updateConfig = useCallback(
@@ -434,41 +471,74 @@ export default function MentalMathTrainer() {
       }
       setConfig((prev) => {
         const next = updater(prev);
-        if (regenerate) {
-          if (next.mode === 'chain') {
+        const validation = validatePracticeConfig(next);
+
+        if (!validation.valid) {
+          if (sessionStartedRef.current) {
+            clearFlashTimer();
             clearChainTimer();
-            const freshChain = generateChainProblem(next);
-            setChainProblem(freshChain);
+            if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+              window.speechSynthesis.cancel();
+            }
+            problemStartMonoRef.current = null;
+            sprintDeadlineRef.current = null;
+            setSessionStarted(false);
+            setSprintActive(false);
+            setSprintFinished(false);
+            setSprintRemaining(60);
             setChainPhase('idle');
-            setInputValue('');
-            setSelectedChoice(null);
-            setFeedback(null);
-            isTransitioningRef.current = false;
-          } else {
-            const fresh = generateProblem(next, historyRef.current);
-            setProblem(fresh);
-            setProblemStartAt(fresh.createdAt);
             setElapsedSec(0);
             setInputValue('');
             setSelectedChoice(null);
             setFeedback(null);
             setHintStepCount(0);
             isTransitioningRef.current = false;
-            scheduleFlashHide(next.flashMs, next.audioEnabled && next.audioOnly);
-            if (next.audioEnabled) {
-              speakIndonesian(formatProblemSpeech(fresh));
+          }
+          return next;
+        }
+
+        if (regenerate && sessionStartedRef.current) {
+          if (next.mode === 'chain') {
+            clearChainTimer();
+            const freshChain = tryGenerateChainProblem(next);
+            if (freshChain.ok) {
+              setChainProblem(freshChain.problem);
             }
-            const qType =
-              next.answerMode === 'mixed' ? fresh.questionType : next.answerMode;
-            if (qType === 'essay') {
-              focusInput();
+            problemStartMonoRef.current = null;
+            setChainPhase('idle');
+            setSessionStarted(false);
+            setInputValue('');
+            setSelectedChoice(null);
+            setFeedback(null);
+            isTransitioningRef.current = false;
+          } else {
+            const generated = tryGenerateProblem(next, historyRef.current);
+            if (generated.ok) {
+              const fresh = generated.problem;
+              setProblem(fresh);
+              problemStartMonoRef.current = getMonotonicNow();
+              setElapsedSec(0);
+              setInputValue('');
+              setSelectedChoice(null);
+              setFeedback(null);
+              setHintStepCount(0);
+              isTransitioningRef.current = false;
+              scheduleFlashHide(next.flashMs, next.audioEnabled && next.audioOnly);
+              if (next.audioEnabled) {
+                speakIndonesian(formatProblemSpeech(fresh));
+              }
+              const qType =
+                next.answerMode === 'mixed' ? fresh.questionType : next.answerMode;
+              if (qType === 'essay') {
+                focusInput();
+              }
             }
           }
         }
         return next;
       });
     },
-    [clearChainTimer, focusInput, scheduleFlashHide],
+    [clearChainTimer, clearFlashTimer, focusInput, scheduleFlashHide],
   );
 
   const handleAnswerModeChange = useCallback(
@@ -479,6 +549,10 @@ export default function MentalMathTrainer() {
       setFeedback(null);
       isTransitioningRef.current = false;
 
+      if (!sessionStartedRef.current) {
+        return;
+      }
+
       if (config.mode === 'chain') {
         if (answerMode === 'essay' && chainPhase === 'answering') {
           focusInput();
@@ -487,13 +561,16 @@ export default function MentalMathTrainer() {
       }
 
       if (answerMode === 'mixed') {
-        const next = generateProblem({...config, answerMode}, historyRef.current);
-        setProblem(next);
-        setProblemStartAt(next.createdAt);
-        setElapsedSec(0);
-        setHintStepCount(0);
-        if (next.questionType === 'essay') {
-          focusInput();
+        const generated = tryGenerateProblem({...config, answerMode}, historyRef.current);
+        if (generated.ok) {
+          const next = generated.problem;
+          setProblem(next);
+          problemStartMonoRef.current = getMonotonicNow();
+          setElapsedSec(0);
+          setHintStepCount(0);
+          if (next.questionType === 'essay') {
+            focusInput();
+          }
         }
       } else if (answerMode === 'essay') {
         focusInput();
@@ -525,12 +602,89 @@ export default function MentalMathTrainer() {
     target?.scrollIntoView({behavior: 'smooth'});
   };
 
+  const startPracticeSession = useCallback(
+    (overrideConfig?: PracticeConfig) => {
+      const activeCfg = overrideConfig ?? config;
+      const validation = validatePracticeConfig(activeCfg);
+      if (!validation.valid) {
+        return;
+      }
+
+      if (advanceTimerRef.current) {
+        clearTimeout(advanceTimerRef.current);
+        advanceTimerRef.current = null;
+      }
+      clearFlashTimer();
+      clearChainTimer();
+
+      setSessionStarted(true);
+      setStreak(0);
+      setQuestionIndex(1);
+      setElapsedSec(0);
+      setInputValue('');
+      setSelectedChoice(null);
+      setFeedback(null);
+      setHintStepCount(0);
+      setSprintFinished(false);
+      setSprintSessionIds([]);
+      isTransitioningRef.current = false;
+
+      if (activeCfg.mode === 'chain') {
+        const generated = tryGenerateChainProblem(activeCfg);
+        if (!generated.ok) {
+          stopPracticeSession();
+          return;
+        }
+        sprintDeadlineRef.current = null;
+        setSprintActive(false);
+        setChainProblem(generated.problem);
+        playChainSequence(generated.problem, activeCfg);
+        return;
+      }
+
+      const generated = tryGenerateProblem(activeCfg, historyRef.current);
+      if (!generated.ok) {
+        stopPracticeSession();
+        return;
+      }
+
+      if (activeCfg.mode === 'sprint60') {
+        sprintDeadlineRef.current = createSprintDeadline(Date.now());
+        setSprintRemaining(60);
+        setSprintActive(true);
+      } else {
+        sprintDeadlineRef.current = null;
+        setSprintActive(false);
+      }
+
+      const fresh = generated.problem;
+      setProblem(fresh);
+      problemStartMonoRef.current = getMonotonicNow();
+      scheduleFlashHide(activeCfg.flashMs, activeCfg.audioEnabled && activeCfg.audioOnly);
+
+      if (activeCfg.audioEnabled) {
+        speakIndonesian(formatProblemSpeech(fresh));
+      }
+
+      const qType =
+        activeCfg.answerMode === 'mixed' ? fresh.questionType : activeCfg.answerMode;
+      if (qType === 'essay') {
+        focusInput();
+      }
+    },
+    [
+      clearChainTimer,
+      clearFlashTimer,
+      config,
+      focusInput,
+      playChainSequence,
+      scheduleFlashHide,
+      stopPracticeSession,
+    ],
+  );
+
   const startSprint = () => {
-    setSprintRemaining(60);
-    setSprintActive(true);
-    setSprintFinished(false);
-    setSprintSessionIds([]);
-    loadNextProblem(config);
+    startPracticeSession({...config, mode: 'sprint60'});
   };
 
   const switchMode = (mode: PracticeMode) => {
@@ -540,37 +694,38 @@ export default function MentalMathTrainer() {
     }
     clearFlashTimer();
     clearChainTimer();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
 
     const nextConfig: PracticeConfig = {...config, mode};
     setConfig(nextConfig);
+    problemStartMonoRef.current = null;
+    sprintDeadlineRef.current = null;
+    setSessionStarted(false);
     setSprintActive(false);
     setSprintFinished(false);
     setSprintRemaining(60);
     setSprintSessionIds([]);
+    setElapsedSec(0);
     setInputValue('');
     setSelectedChoice(null);
     setFeedback(null);
     setHintStepCount(0);
+    setIsEquationHidden(false);
+    setQuestionIndex(1);
     isTransitioningRef.current = false;
 
     if (mode === 'chain') {
-      const nextChain = generateChainProblem(nextConfig);
-      setChainProblem(nextChain);
-      setChainPhase('idle');
-      setIsEquationHidden(false);
-    } else {
-      const fresh = generateProblem(nextConfig, historyRef.current);
-      setProblem(fresh);
-      setProblemStartAt(fresh.createdAt);
-      setElapsedSec(0);
-      scheduleFlashHide(nextConfig.flashMs, nextConfig.audioEnabled && nextConfig.audioOnly);
-      if (nextConfig.audioEnabled) {
-        speakIndonesian(formatProblemSpeech(fresh));
+      const nextChain = tryGenerateChainProblem(nextConfig);
+      if (nextChain.ok) {
+        setChainProblem(nextChain.problem);
       }
-      const qType =
-        nextConfig.answerMode === 'mixed' ? fresh.questionType : nextConfig.answerMode;
-      if (qType === 'essay') {
-        focusInput();
+      setChainPhase('idle');
+    } else {
+      const nextProblem = tryGenerateProblem(nextConfig, historyRef.current);
+      if (nextProblem.ok) {
+        setProblem(nextProblem.problem);
       }
     }
   };
@@ -583,7 +738,8 @@ export default function MentalMathTrainer() {
 
   const buildAttemptRecord = useCallback(
     (chosenValue: number | null, isCorrect: boolean, skipped: boolean): AttemptRecord => {
-      const durationMs = Math.max(100, Date.now() - problemStartAt);
+      const durationMs = computeAttemptDurationMs(problemStartMonoRef.current);
+      const wallNow = Date.now();
       if (config.mode === 'chain') {
         const expr = chainProblem.steps
           .map((s) =>
@@ -593,7 +749,7 @@ export default function MentalMathTrainer() {
           )
           .join(' ');
         return {
-          id: `${chainProblem.id}-${Date.now()}`,
+          id: `${chainProblem.id}-${wallNow}`,
           a: chainProblem.steps[0]?.value ?? 0,
           b: chainProblem.steps.length,
           op: 'add',
@@ -606,12 +762,12 @@ export default function MentalMathTrainer() {
           digitsB: chainProblem.steps.length,
           mode: 'chain',
           expressionLabel: `Berantai: ${expr}`,
-          timestamp: Date.now(),
+          timestamp: wallNow,
         };
       }
 
       return {
-        id: `${problem.id}-${Date.now()}`,
+        id: `${problem.id}-${wallNow}`,
         a: problem.a,
         b: problem.b,
         op: problem.op,
@@ -623,10 +779,10 @@ export default function MentalMathTrainer() {
         digitsA: problem.digitsA,
         digitsB: problem.digitsB,
         mode: config.mode,
-        timestamp: Date.now(),
+        timestamp: wallNow,
       };
     },
-    [chainProblem, config.mode, problem, problemStartAt],
+    [chainProblem, config.mode, problem],
   );
 
   // Record answer for Multiple Choice (works for Relaxed, Sprint, and Chain)
@@ -639,6 +795,7 @@ export default function MentalMathTrainer() {
       setIsEquationHidden(false);
 
       if (config.mode === 'sprint60' && !sprintActive) {
+        sprintDeadlineRef.current = createSprintDeadline(Date.now());
         setSprintActive(true);
       }
 
@@ -712,6 +869,11 @@ export default function MentalMathTrainer() {
       clearFlashTimer();
       setIsEquationHidden(false);
 
+      if (config.mode === 'sprint60' && !sprintActive) {
+        sprintDeadlineRef.current = createSprintDeadline(Date.now());
+        setSprintActive(true);
+      }
+
       const record = buildAttemptRecord(parsedAnswer, isCorrect, skipped);
 
       setHistory((prev) => [record, ...prev].slice(0, 100));
@@ -750,7 +912,13 @@ export default function MentalMathTrainer() {
             type: 'wrong',
             message: `Kurang tepat · Jawaban benar: ${currentExpectedAnswer}`,
           });
-          isTransitioningRef.current = false;
+          if (config.mode === 'sprint60') {
+            advanceTimerRef.current = setTimeout(() => {
+              loadNextProblem();
+            }, 480);
+          } else {
+            isTransitioningRef.current = false;
+          }
         }
       }
     },
@@ -759,6 +927,7 @@ export default function MentalMathTrainer() {
       config.mode,
       chainPhase,
       clearFlashTimer,
+      sprintActive,
       buildAttemptRecord,
       loadNextProblem,
       prefersReducedMotion,
@@ -774,6 +943,7 @@ export default function MentalMathTrainer() {
     setInputValue(cleaned);
 
     if (config.mode === 'sprint60' && !sprintActive && cleaned.length > 0) {
+      sprintDeadlineRef.current = createSprintDeadline();
       setSprintActive(true);
     }
 
@@ -801,6 +971,7 @@ export default function MentalMathTrainer() {
     }
 
     if (config.mode === 'sprint60' && !sprintActive) {
+      sprintDeadlineRef.current = createSprintDeadline();
       setSprintActive(true);
     }
 
@@ -828,8 +999,9 @@ export default function MentalMathTrainer() {
     focusInput();
   };
 
-  // Keyboard shortcuts for Multiple Choice mode (1-4 / A-D, Enter/Space to advance on wrong)
+  // Keyboard shortcuts for Multiple Choice mode (1-6 / A-F, Enter/Space to advance on wrong)
   useEffect(() => {
+    if (!sessionStarted) return;
     if (activeQuestionType !== 'choice') return;
     if (config.mode === 'chain' && chainPhase !== 'answering') return;
 
@@ -878,6 +1050,7 @@ export default function MentalMathTrainer() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    sessionStarted,
     activeQuestionType,
     config.mode,
     chainPhase,
@@ -890,12 +1063,7 @@ export default function MentalMathTrainer() {
 
   const resetSession = () => {
     setStreak(0);
-    setQuestionIndex(1);
-    setSprintRemaining(60);
-    setSprintActive(false);
-    setSprintFinished(false);
-    setSprintSessionIds([]);
-    loadNextProblem(config);
+    stopPracticeSession();
   };
 
   const clearHistory = () => {
@@ -903,11 +1071,7 @@ export default function MentalMathTrainer() {
     historyRef.current = [];
     setStreak(0);
     setBestStreak(0);
-    try {
-      localStorage.removeItem(STORAGE_HISTORY_KEY);
-    } catch {
-      // Ignore
-    }
+    clearHistoryStorage(typeof window !== 'undefined' ? window.localStorage : null);
   };
 
   const handlePeekEquation = () => {
@@ -929,6 +1093,8 @@ export default function MentalMathTrainer() {
   };
 
   const hint = useMemo(() => buildMentalHint(problem), [problem]);
+  const configValidation = useMemo(() => validatePracticeConfig(config), [config]);
+  const isConfigValid = configValidation.valid;
 
   const sprintSummary = useMemo(() => {
     const setIds = new Set(sprintSessionIds);
@@ -1175,7 +1341,11 @@ export default function MentalMathTrainer() {
                 </div>
 
                 <div className="flex items-center gap-3 font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                  {config.mode === 'sprint60' ? (
+                  {!sessionStarted ? (
+                    <span className="font-sans text-xs text-slate-400 dark:text-slate-500">
+                      {config.mode === 'sprint60' ? '60d · Belum mulai' : '0.0d · Belum mulai'}
+                    </span>
+                  ) : config.mode === 'sprint60' ? (
                     <span
                       className={`inline-flex items-center gap-1.5 font-semibold ${
                         sprintRemaining <= 10
@@ -1191,11 +1361,91 @@ export default function MentalMathTrainer() {
                       Soal #{questionIndex} · {elapsedSec.toFixed(1)}d
                     </span>
                   )}
+
+                  {sessionStarted && !sprintFinished && (
+                    <button
+                      type="button"
+                      onClick={stopPracticeSession}
+                      className="font-sans text-xs font-medium text-slate-500 transition-colors hover:text-slate-900 hover:underline dark:text-slate-400 dark:hover:text-slate-100"
+                    >
+                      Berhenti
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* STAGE BRANCH 1: Sprint 60s Complete */}
-              {config.mode === 'sprint60' && sprintFinished ? (
+              {/* STAGE BRANCH 0: Ready / Start Screen (Timer stays at 0 until user clicks Mulai) */}
+              {!sessionStarted && config.mode !== 'chain' ? (
+                <div className="flex min-h-[290px] flex-col items-center justify-center py-8 text-center">
+                  <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                    {config.mode === 'sprint60'
+                      ? 'Tes Kecepatan 60 Detik'
+                      : 'Mode Latihan Santai'}
+                  </p>
+                  <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl dark:text-slate-100">
+                    Siap Berhitung Mental?
+                  </h2>
+                  <p className="mt-2 max-w-md text-sm text-slate-600 dark:text-slate-400">
+                    Atur operasi, digit, dan format di panel sebelah kanan terlebih dahulu. Waktu baru mulai berjalan saat kamu menekan tombol Mulai.
+                  </p>
+
+                  <div className="mt-5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+                    <span>{activeOpLabels}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {config.digitsA === 'random'
+                        ? `Acak (${config.randomMin}–${config.randomMax})`
+                        : `${config.digitsA} digit`}{' '}
+                      &amp;{' '}
+                      {config.digitsB === 'random'
+                        ? `Acak (${config.randomMin}–${config.randomMax})`
+                        : `${config.digitsB} digit`}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{config.format === 'horizontal' ? 'Mendatar' : 'Bersusun'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {config.answerMode === 'choice'
+                        ? `Pilihan Ganda (${config.choiceCount} opsi)`
+                        : config.answerMode === 'essay'
+                          ? 'Esai'
+                          : 'Campur'}
+                    </span>
+                  </div>
+
+                  {!isConfigValid && (
+                    <div
+                      role="alert"
+                      className="mt-5 flex max-w-md items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-left text-xs leading-relaxed text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-200"
+                    >
+                      <AlertTriangle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1">
+                        <p className="font-semibold">Konfigurasi soal tidak memungkinkan</p>
+                        {configValidation.errors.map((err) => (
+                          <p key={err.code}>{err.message}</p>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={!isConfigValid}
+                    onClick={() => startPracticeSession()}
+                    className="mt-7 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 dark:disabled:bg-slate-800 dark:disabled:text-slate-500"
+                  >
+                    <Play className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {config.mode === 'sprint60'
+                        ? 'Mulai Tes 60 Detik'
+                        : 'Mulai Latihan'}
+                    </span>
+                  </button>
+                </div>
+              ) : config.mode === 'sprint60' && sprintFinished ? (
                 <div className="py-14 text-center">
                   <p className="text-sm font-semibold text-blue-700 dark:text-blue-400">
                     Waktu Selesai
@@ -1264,10 +1514,28 @@ export default function MentalMathTrainer() {
                         {config.chainSteps} angka akan muncul bergantian setiap{' '}
                         {(config.chainSpeedMs / 1000).toFixed(1)} detik. Simpan total sementara di kepalamu, lalu jawab hasil akhirnya.
                       </p>
+                      {!isConfigValid && (
+                        <div
+                          role="alert"
+                          className="mt-5 flex max-w-md items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-left text-xs leading-relaxed text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-200"
+                        >
+                          <AlertTriangle
+                            className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400"
+                            aria-hidden="true"
+                          />
+                          <div className="space-y-1">
+                            <p className="font-semibold">Konfigurasi mode berantai tidak memungkinkan</p>
+                            {configValidation.errors.map((err) => (
+                              <p key={err.code}>{err.message}</p>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                       <button
                         type="button"
-                        onClick={() => playChainSequence(chainProblem, config)}
-                        className="mt-6 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                        disabled={!isConfigValid}
+                        onClick={() => startPracticeSession()}
+                        className="mt-6 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 dark:disabled:bg-slate-800 dark:disabled:text-slate-500"
                       >
                         <Play className="h-4 w-4" aria-hidden="true" />
                         <span>Mulai Urutan Angka</span>
@@ -1820,6 +2088,18 @@ export default function MentalMathTrainer() {
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
               Aktif: {activeOpLabels}
             </p>
+            {!isConfigValid && (
+              <div
+                role="alert"
+                className="mt-3 flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-200"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-400"
+                  aria-hidden="true"
+                />
+                <span>{configValidation.errors[0]?.message}</span>
+              </div>
+            )}
 
             {/* 1. Mode Latihan (Santai / Tes 60d / Berantai Anzan) */}
             <div className="mt-5 border-t border-slate-100 pt-5 dark:border-slate-800">
@@ -2240,7 +2520,7 @@ export default function MentalMathTrainer() {
                         }),
                         false,
                       );
-                      if (enabled && config.mode !== 'chain') {
+                      if (enabled && sessionStarted && config.mode !== 'chain') {
                         speakIndonesian(formatProblemSpeech(problem));
                       }
                     }}

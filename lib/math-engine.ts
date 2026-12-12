@@ -8,6 +8,42 @@ export type AnswerMode = 'choice' | 'essay' | 'mixed';
 export type CarryMode = 'any' | 'no-carry' | 'with-carry';
 export type FlashDurationMs = 0 | 1500 | 2500 | 4000;
 
+export type Rng = () => number;
+
+export interface GenerateOptions {
+  seed?: number | string;
+  rng?: Rng;
+  now?: number;
+}
+
+export type ConfigValidationErrorCode =
+  | 'NO_OPERATIONS'
+  | 'SUBTRACTION_NEGATIVE_REQUIRED'
+  | 'SUBTRACTION_BORROW_IMPOSSIBLE'
+  | 'CHAIN_OPERATION_UNSUPPORTED'
+  | 'CHAIN_SUBTRACTION_UNDERFLOW';
+
+export interface ConfigValidationError {
+  code: ConfigValidationErrorCode;
+  message: string;
+  operation?: Operation;
+}
+
+export interface ConfigValidationResult {
+  valid: boolean;
+  errors: ConfigValidationError[];
+}
+
+export class ProblemGenerationError extends Error {
+  readonly errors: ConfigValidationError[];
+
+  constructor(errors: ConfigValidationError[]) {
+    super(errors.map((e) => e.message).join(' '));
+    this.name = 'ProblemGenerationError';
+    this.errors = errors;
+  }
+}
+
 export interface PracticeConfig {
   operations: Operation[];
   digitsA: DigitOption;
@@ -111,30 +147,194 @@ export const DEFAULT_CONFIG: PracticeConfig = {
   chainSpeedMs: 2000,
 };
 
-function randomInt(min: number, max: number): number {
-  return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
-export function generateNumberWithDigits(digits: number): number {
-  if (digits <= 1) {
-    return randomInt(1, 9);
+export function createSeededRng(seed: number | string): Rng {
+  let hash = 2166136261 >>> 0;
+  const text = String(seed);
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
   }
-  const min = Math.pow(10, digits - 1);
-  const max = Math.pow(10, digits) - 1;
-  return randomInt(min, max);
+  let state = hash >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-function resolveDigitCount(
+function resolveRng(options?: GenerateOptions): Rng {
+  if (options?.rng) return options.rng;
+  if (options?.seed !== undefined) return createSeededRng(options.seed);
+  return Math.random;
+}
+
+function randomInt(min: number, max: number, rng: Rng = Math.random): number {
+  const low = Math.ceil(min);
+  const high = Math.floor(max);
+  if (high <= low) return low;
+  return Math.floor(rng() * (high - low + 1)) + low;
+}
+
+function minValueForDigits(digits: number): number {
+  return digits <= 1 ? 1 : Math.pow(10, digits - 1);
+}
+
+function maxValueForDigits(digits: number): number {
+  return Math.pow(10, Math.max(1, digits)) - 1;
+}
+
+export function getDigitLength(n: number): number {
+  return String(Math.abs(Math.trunc(n))).length;
+}
+
+export function computeAnswer(a: number, b: number, op: Operation): number {
+  if (op === 'add') return a + b;
+  if (op === 'sub') return a - b;
+  return a * b;
+}
+
+export function generateNumberWithDigits(
+  digits: number,
+  rng: Rng = Math.random,
+): number {
+  return randomInt(minValueForDigits(digits), maxValueForDigits(digits), rng);
+}
+
+export function getAllowedDigitCounts(
   option: DigitOption,
   randomMin: DigitCount,
   randomMax: DigitCount,
-): number {
+): DigitCount[] {
   if (option !== 'random') {
-    return option;
+    return [option];
   }
   const low = Math.min(randomMin, randomMax);
   const high = Math.max(randomMin, randomMax);
-  return randomInt(low, high);
+  const counts: DigitCount[] = [];
+  for (let d = low; d <= high; d++) {
+    counts.push(d as DigitCount);
+  }
+  return counts;
+}
+
+function getFeasibleDigitPairs(
+  config: PracticeConfig,
+  op: Operation,
+): Array<[DigitCount, DigitCount]> {
+  const allowedA = getAllowedDigitCounts(
+    config.digitsA,
+    config.randomMin,
+    config.randomMax,
+  );
+  const allowedB = getAllowedDigitCounts(
+    config.digitsB,
+    config.randomMin,
+    config.randomMax,
+  );
+  const pairs: Array<[DigitCount, DigitCount]> = [];
+
+  for (const dA of allowedA) {
+    for (const dB of allowedB) {
+      if (op === 'sub') {
+        if (!config.allowNegative && dA < dB) continue;
+        if (config.carryMode === 'with-carry' && Math.max(dA, dB) < 2) continue;
+      }
+      pairs.push([dA, dB]);
+    }
+  }
+  return pairs;
+}
+
+export function validatePracticeConfig(
+  config: PracticeConfig,
+): ConfigValidationResult {
+  const errors: ConfigValidationError[] = [];
+
+  if (!Array.isArray(config.operations) || config.operations.length === 0) {
+    errors.push({
+      code: 'NO_OPERATIONS',
+      message: 'Pilih minimal satu jenis operasi (+, −, atau ×).',
+    });
+    return {valid: false, errors};
+  }
+
+  const allowedA = getAllowedDigitCounts(
+    config.digitsA,
+    config.randomMin,
+    config.randomMax,
+  );
+  const allowedB = getAllowedDigitCounts(
+    config.digitsB,
+    config.randomMin,
+    config.randomMax,
+  );
+
+  if (config.mode === 'chain') {
+    const hasAdd = config.operations.includes('add');
+    const hasSub = config.operations.includes('sub');
+
+    if (!hasAdd && !hasSub) {
+      errors.push({
+        code: 'CHAIN_OPERATION_UNSUPPORTED',
+        operation: 'mul',
+        message:
+          'Mode Berantai (Flash Anzan) hanya mendukung Pertambahan (+) atau Pengurangan (−). Aktifkan + atau −, atau pindah ke mode Santai/Tes 60d.',
+      });
+      return {valid: false, errors};
+    }
+
+    if (!hasAdd && hasSub && !config.allowNegative) {
+      const maxStart = maxValueForDigits(Math.max(...allowedA));
+      const minStep = minValueForDigits(Math.min(...allowedB));
+      const requiredStart = (config.chainSteps - 1) * minStep;
+      if (maxStart < requiredStart) {
+        errors.push({
+          code: 'CHAIN_SUBTRACTION_UNDERFLOW',
+          operation: 'sub',
+          message:
+            'Mode Berantai khusus Pengurangan tanpa hasil negatif tidak cukup untuk jumlah langkah dan digit ini. Tambahkan operasi Tambah (+), perbesar digit pertama, atau izinkan hasil negatif.',
+        });
+      }
+    }
+
+    return {valid: errors.length === 0, errors};
+  }
+
+  if (config.operations.includes('sub')) {
+    let hasNonNegativePair = false;
+    let hasBorrowPair = false;
+
+    for (const dA of allowedA) {
+      for (const dB of allowedB) {
+        const signOk = config.allowNegative || dA >= dB;
+        if (signOk) {
+          hasNonNegativePair = true;
+          if (Math.max(dA, dB) >= 2) {
+            hasBorrowPair = true;
+          }
+        }
+      }
+    }
+
+    if (!hasNonNegativePair) {
+      errors.push({
+        code: 'SUBTRACTION_NEGATIVE_REQUIRED',
+        operation: 'sub',
+        message:
+          'Pengurangan dengan digit pertama lebih kecil dari digit kedua selalu menghasilkan bilangan negatif. Perbesar digit pertama, aktifkan "Izinkan hasil negatif", atau matikan Pengurangan.',
+      });
+    } else if (config.carryMode === 'with-carry' && !hasBorrowPair) {
+      errors.push({
+        code: 'SUBTRACTION_BORROW_IMPOSSIBLE',
+        operation: 'sub',
+        message:
+          'Pengurangan 1 digit − 1 digit tidak pernah melibatkan pinjaman (borrow). Ubah Simpan/Pinjam ke "Semua" atau "Tanpa", atau gunakan minimal 2 digit.',
+      });
+    }
+  }
+
+  return {valid: errors.length === 0, errors};
 }
 
 export function hasCarryOrBorrow(a: number, b: number, op: Operation): boolean {
@@ -173,177 +373,540 @@ export function hasCarryOrBorrow(a: number, b: number, op: Operation): boolean {
   return false;
 }
 
-function resolveQuestionType(answerMode: AnswerMode): 'choice' | 'essay' {
+export function doesPairSatisfyConfig(
+  a: number,
+  b: number,
+  op: Operation,
+  config: PracticeConfig,
+): boolean {
+  if (!config.operations.includes(op)) return false;
+  if (a <= 0 || b <= 0 || !Number.isInteger(a) || !Number.isInteger(b)) {
+    return false;
+  }
+
+  const allowedA = getAllowedDigitCounts(
+    config.digitsA,
+    config.randomMin,
+    config.randomMax,
+  );
+  const allowedB = getAllowedDigitCounts(
+    config.digitsB,
+    config.randomMin,
+    config.randomMax,
+  );
+
+  if (
+    !allowedA.includes(getDigitLength(a) as DigitCount) ||
+    !allowedB.includes(getDigitLength(b) as DigitCount)
+  ) {
+    return false;
+  }
+
+  if (op === 'sub' && !config.allowNegative && a < b) {
+    return false;
+  }
+
+  if (config.carryMode === 'with-carry' && !hasCarryOrBorrow(a, b, op)) {
+    return false;
+  }
+  if (config.carryMode === 'no-carry' && hasCarryOrBorrow(a, b, op)) {
+    return false;
+  }
+
+  return true;
+}
+
+function digitsToNumber(digitsLsbFirst: number[]): number {
+  let value = 0;
+  let place = 1;
+  for (const d of digitsLsbFirst) {
+    value += d * place;
+    place *= 10;
+  }
+  return value;
+}
+
+function constructAddNoCarry(dA: number, dB: number, rng: Rng): [number, number] {
+  const digitsA: number[] = [];
+  const digitsB: number[] = [];
+  const maxD = Math.max(dA, dB);
+
+  for (let p = 0; p < maxD; p++) {
+    const hasA = p < dA;
+    const hasB = p < dB;
+    const minA = p === dA - 1 ? 1 : 0;
+    const minB = p === dB - 1 ? 1 : 0;
+
+    if (hasA && hasB) {
+      if (rng() < 0.5) {
+        const da = randomInt(minA, 9 - minB, rng);
+        const db = randomInt(minB, 9 - da, rng);
+        digitsA.push(da);
+        digitsB.push(db);
+      } else {
+        const db = randomInt(minB, 9 - minA, rng);
+        const da = randomInt(minA, 9 - db, rng);
+        digitsA.push(da);
+        digitsB.push(db);
+      }
+    } else if (hasA) {
+      digitsA.push(randomInt(minA, 9, rng));
+    } else if (hasB) {
+      digitsB.push(randomInt(minB, 9, rng));
+    }
+  }
+
+  return [digitsToNumber(digitsA), digitsToNumber(digitsB)];
+}
+
+function constructAddWithCarry(dA: number, dB: number, rng: Rng): [number, number] {
+  const digitsA: number[] = Array.from({length: dA}, (_, p) =>
+    randomInt(p === dA - 1 ? 1 : 0, 9, rng),
+  );
+  const digitsB: number[] = Array.from({length: dB}, (_, p) =>
+    randomInt(p === dB - 1 ? 1 : 0, 9, rng),
+  );
+
+  const overlap = Math.min(dA, dB);
+  const carryPos = randomInt(0, overlap - 1, rng);
+  const da = randomInt(1, 9, rng);
+  const db = randomInt(10 - da, 9, rng);
+  digitsA[carryPos] = da;
+  digitsB[carryPos] = db;
+
+  return [digitsToNumber(digitsA), digitsToNumber(digitsB)];
+}
+
+function constructSubNoCarry(
+  dA: number,
+  dB: number,
+  allowNegative: boolean,
+  rng: Rng,
+): [number, number] {
+  const dBig = Math.max(dA, dB);
+  const dSmall = Math.min(dA, dB);
+  const bigDigits: number[] = [];
+  const smallDigits: number[] = [];
+
+  for (let p = 0; p < dBig; p++) {
+    const minBig = p === dBig - 1 ? 1 : 0;
+    if (p < dSmall) {
+      const minSmall = p === dSmall - 1 ? 1 : 0;
+      const ds = randomInt(minSmall, 9, rng);
+      const db = randomInt(Math.max(minBig, ds), 9, rng);
+      smallDigits.push(ds);
+      bigDigits.push(db);
+    } else {
+      bigDigits.push(randomInt(minBig, 9, rng));
+    }
+  }
+
+  const big = digitsToNumber(bigDigits);
+  const small = digitsToNumber(smallDigits);
+
+  if (dA > dB) return [big, small];
+  if (dA < dB) return [small, big];
+  if (allowNegative && rng() < 0.5) return [small, big];
+  return [big, small];
+}
+
+function constructSubWithCarry(
+  dA: number,
+  dB: number,
+  allowNegative: boolean,
+  rng: Rng,
+): [number, number] {
+  const dBig = Math.max(dA, dB);
+  const dSmall = Math.min(dA, dB);
+  const bigDigits: number[] = Array.from({length: dBig}, (_, p) =>
+    randomInt(p === dBig - 1 ? 1 : 0, 9, rng),
+  );
+  const smallDigits: number[] = Array.from({length: dSmall}, (_, p) =>
+    randomInt(p === dSmall - 1 ? 1 : 0, 9, rng),
+  );
+
+  // Guarantee big > small at the most significant digit
+  if (dBig === dSmall) {
+    const dsTop = randomInt(1, 8, rng);
+    const dbTop = randomInt(dsTop + 1, 9, rng);
+    smallDigits[dSmall - 1] = dsTop;
+    bigDigits[dBig - 1] = dbTop;
+  }
+
+  // Guarantee at least one borrow at a strictly lower place
+  const maxBorrowPos = Math.min(dBig - 2, dSmall - 1);
+  const borrowPos = randomInt(0, maxBorrowPos, rng);
+  const minSmallAtPos = borrowPos === dSmall - 1 ? 1 : 0;
+  const dsBorrow = randomInt(Math.max(1, minSmallAtPos), 9, rng);
+  const dbBorrow = randomInt(0, dsBorrow - 1, rng);
+  smallDigits[borrowPos] = dsBorrow;
+  bigDigits[borrowPos] = dbBorrow;
+
+  const big = digitsToNumber(bigDigits);
+  const small = digitsToNumber(smallDigits);
+
+  if (dA > dB) return [big, small];
+  if (dA < dB) return [small, big];
+  if (allowNegative && rng() < 0.5) return [small, big];
+  return [big, small];
+}
+
+const MUL_NO_CARRY_CAPS: ReadonlyArray<[number, number]> = [
+  [1, 9],
+  [2, 4],
+  [3, 3],
+  [4, 2],
+  [9, 1],
+];
+
+function constructMulNoCarry(dA: number, dB: number, rng: Rng): [number, number] {
+  const [capA, capB] = MUL_NO_CARRY_CAPS[randomInt(0, MUL_NO_CARRY_CAPS.length - 1, rng)];
+  const digitsA: number[] = Array.from({length: dA}, (_, p) =>
+    randomInt(p === dA - 1 ? 1 : 0, capA, rng),
+  );
+  const digitsB: number[] = Array.from({length: dB}, (_, p) =>
+    randomInt(p === dB - 1 ? 1 : 0, capB, rng),
+  );
+  return [digitsToNumber(digitsA), digitsToNumber(digitsB)];
+}
+
+function constructMulWithCarry(dA: number, dB: number, rng: Rng): [number, number] {
+  const digitsA: number[] = Array.from({length: dA}, (_, p) =>
+    randomInt(p === dA - 1 ? 1 : 0, 9, rng),
+  );
+  const digitsB: number[] = Array.from({length: dB}, (_, p) =>
+    randomInt(p === dB - 1 ? 1 : 0, 9, rng),
+  );
+  const posA = randomInt(0, dA - 1, rng);
+  const posB = randomInt(0, dB - 1, rng);
+  const da = randomInt(2, 9, rng);
+  const minDb = Math.ceil(10 / da);
+  const db = randomInt(minDb, 9, rng);
+  digitsA[posA] = da;
+  digitsB[posB] = db;
+  return [digitsToNumber(digitsA), digitsToNumber(digitsB)];
+}
+
+function generateConstrainedPair(
+  op: Operation,
+  dA: DigitCount,
+  dB: DigitCount,
+  config: PracticeConfig,
+  rng: Rng,
+): [number, number] {
+  // Natural uniform sampling first (preserves natural distribution for common cases)
+  const maxNaturalAttempts = config.carryMode === 'any' ? 1 : 24;
+  for (let attempt = 0; attempt < maxNaturalAttempts; attempt++) {
+    let a = generateNumberWithDigits(dA, rng);
+    let b = generateNumberWithDigits(dB, rng);
+
+    if (op === 'sub' && !config.allowNegative && a < b && dA === dB) {
+      [a, b] = [b, a];
+    }
+
+    if (doesPairSatisfyConfig(a, b, op, config)) {
+      return [a, b];
+    }
+  }
+
+  // Exact deterministic constructive fallback guarantees 100% satisfaction for rare valid constraints
+  if (op === 'add') {
+    return config.carryMode === 'no-carry'
+      ? constructAddNoCarry(dA, dB, rng)
+      : constructAddWithCarry(dA, dB, rng);
+  }
+
+  if (op === 'sub') {
+    return config.carryMode === 'no-carry'
+      ? constructSubNoCarry(dA, dB, config.allowNegative, rng)
+      : constructSubWithCarry(dA, dB, config.allowNegative, rng);
+  }
+
+  return config.carryMode === 'no-carry'
+    ? constructMulNoCarry(dA, dB, rng)
+    : constructMulWithCarry(dA, dB, rng);
+}
+
+function resolveQuestionType(
+  answerMode: AnswerMode,
+  rng: Rng = Math.random,
+): 'choice' | 'essay' {
   if (answerMode === 'mixed') {
-    return Math.random() < 0.5 ? 'choice' : 'essay';
+    return rng() < 0.5 ? 'choice' : 'essay';
   }
   return answerMode;
+}
+
+function buildProblemId(prefix: string, options: GenerateOptions | undefined, rng: Rng): string {
+  const token = Math.floor(rng() * 1_679_616)
+    .toString(36)
+    .padStart(4, '0');
+  if (options?.seed !== undefined) {
+    return `${prefix}-s-${token}`;
+  }
+  const stamp = options?.now ?? Date.now();
+  return `${prefix}-${stamp}-${token}`;
 }
 
 export function generateProblem(
   config: PracticeConfig,
   history: AttemptRecord[] = [],
+  options?: GenerateOptions,
 ): MathProblem {
-  const ops =
-    config.operations.length > 0 ? config.operations : (['add'] as Operation[]);
+  const validation = validatePracticeConfig({
+    ...config,
+    mode: config.mode === 'chain' ? 'relaxed' : config.mode,
+  });
+  if (!validation.valid) {
+    throw new ProblemGenerationError(validation.errors);
+  }
 
-  // Adaptive spaced repetition: re-surface missed or slow problems (~30% chance when available)
-  if (config.adaptiveFocus && history.length >= 4 && Math.random() < 0.3) {
+  const rng = resolveRng(options);
+  const createdAt =
+    options?.now ?? (options?.seed !== undefined ? 0 : Date.now());
+
+  // Adaptive spaced repetition: re-surface missed or slow problems strictly matching active constraints
+  if (config.adaptiveFocus && history.length >= 4 && rng() < 0.3) {
     const recentPool = history.slice(0, 60).filter(
       (item) =>
         item.mode !== 'chain' &&
-        ops.includes(item.op) &&
-        (!item.isCorrect || item.durationMs >= 4500),
+        (!item.isCorrect || item.durationMs >= 4500) &&
+        doesPairSatisfyConfig(item.a, item.b, item.op, config),
     );
+
     if (recentPool.length > 0) {
-      // Avoid repeating the very last question immediately
       const last = history[0];
       const filtered = recentPool.filter(
-        (item) => !(last && item.a === last.a && item.b === last.b && item.op === last.op),
+        (item) =>
+          !(last && item.a === last.a && item.b === last.b && item.op === last.op),
       );
       const source = filtered.length > 0 ? filtered : recentPool;
-      const picked = source[randomInt(0, source.length - 1)];
+      const picked = source[randomInt(0, source.length - 1, rng)];
 
-      // Slight variation or exact retry (60% exact retry for memory consolidation, 40% near-neighbor)
       let a = picked.a;
       let b = picked.b;
       const op = picked.op;
-      if (Math.random() < 0.4) {
-        const deltaA = randomInt(-2, 2);
-        const deltaB = randomInt(-2, 2);
-        const candA = a + deltaA;
-        const candB = b + deltaB;
-        if (candA > 0 && candB > 0 && String(candA).length === picked.digitsA && String(candB).length === picked.digitsB) {
+
+      if (rng() < 0.4) {
+        const candA = a + randomInt(-2, 2, rng);
+        const candB = b + randomInt(-2, 2, rng);
+        if (doesPairSatisfyConfig(candA, candB, op, config)) {
           a = candA;
           b = candB;
-          if (op === 'sub' && !config.allowNegative && a < b) {
-            [a, b] = [b, a];
-          }
+        } else if (
+          op === 'sub' &&
+          !config.allowNegative &&
+          candA < candB &&
+          doesPairSatisfyConfig(candB, candA, op, config)
+        ) {
+          a = candB;
+          b = candA;
         }
       }
 
-      const answer = op === 'add' ? a + b : op === 'sub' ? a - b : a * b;
+      const answer = computeAnswer(a, b, op);
       return {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: buildProblemId('p', options, rng),
         a,
         b,
         op,
         answer,
-        choices: generateChoices(a, b, op, answer, config.choiceCount),
-        questionType: resolveQuestionType(config.answerMode),
-        digitsA: String(a).length,
-        digitsB: String(b).length,
+        choices: generateChoices(
+          a,
+          b,
+          op,
+          answer,
+          config.choiceCount,
+          config.allowNegative,
+          rng,
+        ),
+        questionType: resolveQuestionType(config.answerMode, rng),
+        digitsA: getDigitLength(a),
+        digitsB: getDigitLength(b),
         isReview: true,
-        createdAt: Date.now(),
+        createdAt,
       };
     }
   }
 
-  const op = ops[randomInt(0, ops.length - 1)];
+  const op = config.operations[randomInt(0, config.operations.length - 1, rng)];
+  const feasiblePairs = getFeasibleDigitPairs(config, op);
+  const [dA, dB] = feasiblePairs[randomInt(0, feasiblePairs.length - 1, rng)];
+  const [a, b] = generateConstrainedPair(op, dA, dB, config, rng);
 
-  let bestA = 1;
-  let bestB = 1;
-
-  // Attempt up to 30 times to satisfy carryMode constraint
-  for (let attempt = 0; attempt < 30; attempt++) {
-    let dA = resolveDigitCount(config.digitsA, config.randomMin, config.randomMax);
-    let dB = resolveDigitCount(config.digitsB, config.randomMin, config.randomMax);
-
-    if (
-      op === 'sub' &&
-      !config.allowNegative &&
-      config.digitsA === 'random' &&
-      config.digitsB === 'random' &&
-      dA < dB
-    ) {
-      [dA, dB] = [dB, dA];
-    }
-
-    let a = generateNumberWithDigits(dA);
-    let b = generateNumberWithDigits(dB);
-
-    if (op === 'sub' && !config.allowNegative && a < b) {
-      if (dA === dB) {
-        [a, b] = [b, a];
-      } else if (config.digitsA === 'random' || config.digitsB === 'random') {
-        [a, b] = [b, a];
-      }
-    }
-
-    bestA = a;
-    bestB = b;
-
-    if (config.carryMode === 'any') break;
-    const carry = hasCarryOrBorrow(a, b, op);
-    if (config.carryMode === 'with-carry' && carry) break;
-    if (config.carryMode === 'no-carry' && !carry) break;
+  if (!doesPairSatisfyConfig(a, b, op, config)) {
+    throw new ProblemGenerationError([
+      {
+        code: 'SUBTRACTION_NEGATIVE_REQUIRED',
+        operation: op,
+        message: 'Konfigurasi soal tidak dapat dipenuhi tanpa melanggar batasan aktif.',
+      },
+    ]);
   }
 
-  let answer = 0;
-  if (op === 'add') answer = bestA + bestB;
-  else if (op === 'sub') answer = bestA - bestB;
-  else answer = bestA * bestB;
+  const answer = computeAnswer(a, b, op);
 
   return {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    a: bestA,
-    b: bestB,
+    id: buildProblemId('p', options, rng),
+    a,
+    b,
     op,
     answer,
-    choices: generateChoices(bestA, bestB, op, answer, config.choiceCount),
-    questionType: resolveQuestionType(config.answerMode),
-    digitsA: String(bestA).length,
-    digitsB: String(bestB).length,
+    choices: generateChoices(
+      a,
+      b,
+      op,
+      answer,
+      config.choiceCount,
+      config.allowNegative,
+      rng,
+    ),
+    questionType: resolveQuestionType(config.answerMode, rng),
+    digitsA: getDigitLength(a),
+    digitsB: getDigitLength(b),
     isReview: false,
-    createdAt: Date.now(),
+    createdAt,
   };
 }
 
-export function generateChainProblem(config: PracticeConfig): ChainProblem {
+export function tryGenerateProblem(
+  config: PracticeConfig,
+  history: AttemptRecord[] = [],
+  options?: GenerateOptions,
+):
+  | {ok: true; problem: MathProblem}
+  | {ok: false; errors: ConfigValidationError[]} {
+  const validation = validatePracticeConfig({
+    ...config,
+    mode: config.mode === 'chain' ? 'relaxed' : config.mode,
+  });
+  if (!validation.valid) {
+    return {ok: false, errors: validation.errors};
+  }
+  return {ok: true, problem: generateProblem(config, history, options)};
+}
+
+export function generateChainProblem(
+  config: PracticeConfig,
+  options?: GenerateOptions,
+): ChainProblem {
+  const validation = validatePracticeConfig({...config, mode: 'chain'});
+  if (!validation.valid) {
+    throw new ProblemGenerationError(validation.errors);
+  }
+
+  const rng = resolveRng(options);
+  const createdAt =
+    options?.now ?? (options?.seed !== undefined ? 0 : Date.now());
+
+  const canAdd = config.operations.includes('add');
   const canSub = config.operations.includes('sub');
   const stepCount = config.chainSteps;
+  const allowedA = getAllowedDigitCounts(
+    config.digitsA,
+    config.randomMin,
+    config.randomMax,
+  );
+  const allowedB = getAllowedDigitCounts(
+    config.digitsB,
+    config.randomMin,
+    config.randomMax,
+  );
+
   const steps: ChainStep[] = [];
   let running = 0;
 
-  // Keep Flash Anzan digits realistic (cap at 3 digits if random max is 4 to keep chain playable, or respect user choice)
-  for (let i = 0; i < stepCount; i++) {
-    const d = resolveDigitCount(
-      i === 0 ? config.digitsA : config.digitsB,
-      config.randomMin,
-      config.randomMax,
+  if (!canAdd && canSub && !config.allowNegative) {
+    // Sub-only chain with non-negative running total invariant
+    const minStepVal = minValueForDigits(Math.min(...allowedB));
+    const minRequiredStart = (stepCount - 1) * minStepVal;
+    const validStartDigits = allowedA.filter(
+      (d) => maxValueForDigits(d) >= minRequiredStart,
     );
-    const val = generateNumberWithDigits(Math.min(d, 3));
+    const startD = validStartDigits[randomInt(0, validStartDigits.length - 1, rng)];
+    const startMin = Math.max(minValueForDigits(startD), minRequiredStart);
+    const startMax = maxValueForDigits(startD);
+    running = randomInt(startMin, startMax, rng);
+    steps.push({op: 'start', value: running, runningTotal: running});
 
-    if (i === 0) {
-      running = val;
-      steps.push({op: 'start', value: val, runningTotal: running});
-    } else {
-      const wantSub = canSub && Math.random() < 0.4;
-      if (wantSub && (config.allowNegative || running - val >= 0)) {
+    for (let i = 1; i < stepCount; i++) {
+      const remainingAfter = stepCount - 1 - i;
+      const reserve = remainingAfter * minStepVal;
+      const maxAllowed = running - reserve;
+      const eligibleDigits = allowedB.filter(
+        (d) => minValueForDigits(d) <= maxAllowed,
+      );
+      const stepD = eligibleDigits[randomInt(0, eligibleDigits.length - 1, rng)];
+      const stepMin = minValueForDigits(stepD);
+      const stepMax = Math.min(maxValueForDigits(stepD), maxAllowed);
+      const val = randomInt(stepMin, stepMax, rng);
+      running -= val;
+      steps.push({op: 'sub', value: val, runningTotal: running});
+    }
+  } else {
+    for (let i = 0; i < stepCount; i++) {
+      const digitsPool = i === 0 ? allowedA : allowedB;
+      const d = digitsPool[randomInt(0, digitsPool.length - 1, rng)];
+      const val = generateNumberWithDigits(d, rng);
+
+      if (i === 0) {
+        running = val;
+        steps.push({op: 'start', value: val, runningTotal: running});
+      } else if (!canAdd && canSub) {
         running -= val;
         steps.push({op: 'sub', value: val, runningTotal: running});
-      } else {
+      } else if (canAdd && !canSub) {
         running += val;
         steps.push({op: 'add', value: val, runningTotal: running});
+      } else {
+        const wantSub = rng() < 0.4;
+        if (wantSub && (config.allowNegative || running - val >= 0)) {
+          running -= val;
+          steps.push({op: 'sub', value: val, runningTotal: running});
+        } else {
+          running += val;
+          steps.push({op: 'add', value: val, runningTotal: running});
+        }
       }
     }
   }
 
   const lastVal = steps[steps.length - 1]?.value ?? 10;
   return {
-    id: `chain-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: buildProblemId('chain', options, rng),
     steps,
     answer: running,
-    choices: generateChoices(Math.abs(running), lastVal, 'add', running, config.choiceCount),
-    questionType: resolveQuestionType(config.answerMode),
-    createdAt: Date.now(),
+    choices: generateChoices(
+      Math.abs(running),
+      lastVal,
+      'add',
+      running,
+      config.choiceCount,
+      config.allowNegative,
+      rng,
+    ),
+    questionType: resolveQuestionType(config.answerMode, rng),
+    createdAt,
   };
 }
 
-function shuffleArray<T>(arr: T[]): T[] {
+export function tryGenerateChainProblem(
+  config: PracticeConfig,
+  options?: GenerateOptions,
+):
+  | {ok: true; problem: ChainProblem}
+  | {ok: false; errors: ConfigValidationError[]} {
+  const validation = validatePracticeConfig({...config, mode: 'chain'});
+  if (!validation.valid) {
+    return {ok: false, errors: validation.errors};
+  }
+  return {ok: true, problem: generateChainProblem(config, options)};
+}
+
+function shuffleArray<T>(arr: T[], rng: Rng = Math.random): T[] {
   const copy = [...arr];
   for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(rng() * (i + 1));
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy;
@@ -355,15 +918,16 @@ export function generateChoices(
   op: Operation,
   answer: number,
   choiceCount: 4 | 6 = 4,
+  allowNegative: boolean = false,
+  rng: Rng = Math.random,
 ): number[] {
-  const allowNeg = answer < 0;
+  const allowNeg = allowNegative || answer < 0;
   const absAns = Math.abs(answer);
   const distractorTarget = choiceCount - 1;
 
-  // Choose base step so:
-  // 1) For >= 25, EVERY distractor shares the exact same last digit (zero last-digit leak!)
-  // 2) For mul with even / multiple-of-20 answer, parity / tens-parity never leaks!
-  // 3) For < 25, tight consecutive clustering prevents magnitude estimation leaks!
+  // 1) For >= 25, every distractor shares the exact same last digit (zero last-digit leak)
+  // 2) For mul with even / multiple-of-20 answer, parity / tens-parity never leaks
+  // 3) For < 25, tight consecutive clustering prevents magnitude estimation leaks
   let baseStep = 10;
   if (absAns < 25) {
     baseStep = op === 'mul' && absAns >= 6 && answer % 2 === 0 ? 2 : 1;
@@ -373,37 +937,34 @@ export function generateChoices(
     baseStep = 10;
   }
 
-  // Randomize the true answer's rank among the sorted options (eliminates "pick the middle" bias)
+  // Randomize the true answer's rank among sorted options (eliminates "pick the middle" bias)
   const maxStepsBelow = allowNeg
     ? distractorTarget
     : Math.min(distractorTarget, Math.floor(answer / baseStep));
 
   const maxRank = Math.min(distractorTarget, maxStepsBelow);
-  const targetRank = maxRank > 0 ? randomInt(0, maxRank) : 0;
+  const targetRank = maxRank > 0 ? randomInt(0, maxRank, rng) : 0;
 
   const belowCount = targetRank;
   const aboveCount = distractorTarget - belowCount;
 
   const picked = new Set<number>();
 
-  // Build tight asymmetric offsets below & above while preserving last digit & magnitude
   const buildSideOffsets = (count: number, direction: -1 | 1) => {
     const result: number[] = [];
     if (count <= 0) return result;
 
-    // For large answers (>= 300), occasionally include a ±100 carry-slip while keeping tight ±10/±20 neighbors
     const includeHundredSlip =
-      absAns >= 300 && baseStep >= 10 && count >= 2 && Math.random() < 0.35;
+      absAns >= 300 && baseStep >= 10 && count >= 2 && rng() < 0.35;
 
     let multiplier = 1;
     let skipsUsed = 0;
     while (result.length < count) {
-      // Allow a small occasional skip (e.g. +10, +30 instead of +10, +20) so spacing isn't always robotic
       if (
         result.length > 0 &&
         skipsUsed === 0 &&
         absAns >= 60 &&
-        Math.random() < 0.3
+        rng() < 0.3
       ) {
         multiplier += 1;
         skipsUsed += 1;
@@ -417,7 +978,13 @@ export function generateChoices(
       const validSign = allowNeg || candidate >= 0;
       const validZero = !(absAns >= 10 && candidate === 0);
 
-      if (validSign && validZero && candidate !== answer && !picked.has(candidate)) {
+      if (
+        Number.isSafeInteger(candidate) &&
+        validSign &&
+        validZero &&
+        candidate !== answer &&
+        !picked.has(candidate)
+      ) {
         picked.add(candidate);
         result.push(candidate);
       }
@@ -431,16 +998,21 @@ export function generateChoices(
   buildSideOffsets(belowCount, -1);
   buildSideOffsets(aboveCount, 1);
 
-  // Fill any remaining slots (e.g., if answer is near 0 and couldn't place enough below)
   let fallbackMul = 1;
   while (picked.size < distractorTarget) {
     const up = answer + fallbackMul * baseStep;
     const down = answer - fallbackMul * baseStep;
-    if (up !== answer && !picked.has(up)) {
+    if (
+      Number.isSafeInteger(up) &&
+      (allowNeg || up >= 0) &&
+      up !== answer &&
+      !picked.has(up)
+    ) {
       picked.add(up);
     }
     if (
       picked.size < distractorTarget &&
+      Number.isSafeInteger(down) &&
       (allowNeg || down >= 0) &&
       !(absAns >= 10 && down === 0) &&
       down !== answer &&
@@ -451,7 +1023,7 @@ export function generateChoices(
     fallbackMul += 1;
   }
 
-  return shuffleArray([answer, ...Array.from(picked).slice(0, distractorTarget)]);
+  return shuffleArray([answer, ...Array.from(picked).slice(0, distractorTarget)], rng);
 }
 
 function splitPlaceValues(n: number): number[] {
@@ -586,7 +1158,6 @@ export function buildMentalHint(problem: MathProblem): {
     };
   }
 
-  // Multiplication (Arthur Benjamin Left-to-Right & Shortcut Rules)
   if (b === 5 || a === 5) {
     const other = a === 5 ? b : a;
     return {
@@ -620,7 +1191,6 @@ export function buildMentalHint(problem: MathProblem): {
     };
   }
 
-  // Prefer breaking the number with fewer non-zero digits or smaller magnitude for cleaner mental steps
   const primary = a >= b ? b : a;
   const target = a >= b ? a : b;
   const parts = splitPlaceValues(target);
