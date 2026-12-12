@@ -1,0 +1,6 @@
+{
+  "name": "HitungMental",
+  "description": "Website latihan berhitung mental untuk pertambahan, pengurangan, dan perkalian dengan pengaturan digit fleksibel serta format mendatar atau bersusun.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
